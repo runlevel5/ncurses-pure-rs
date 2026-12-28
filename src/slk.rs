@@ -182,7 +182,7 @@ impl SlkState {
         let num = format.num_labels();
         Self {
             format,
-            labels: Vec::from_fn(num, |_| SoftLabel::new()),
+            labels: (0..num).map(|_| SoftLabel::new()).collect(),
             initialized: false,
             hidden: false,
             attrs: 0,

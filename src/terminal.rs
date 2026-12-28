@@ -1457,8 +1457,12 @@ fn speed_to_baud(speed: libc::speed_t) -> i32 {
         libc::B9600 => 9600,
         libc::B19200 => 19200,
         libc::B38400 => 38400,
+        // AIX's termios stops at B38400.
+        #[cfg(not(target_os = "aix"))]
         libc::B57600 => 57600,
+        #[cfg(not(target_os = "aix"))]
         libc::B115200 => 115200,
+        #[cfg(not(target_os = "aix"))]
         libc::B230400 => 230400,
         #[cfg(any(target_os = "linux", target_os = "android"))]
         libc::B460800 => 460800,
@@ -1656,6 +1660,54 @@ pub(crate) mod tty_tests {
         _driver_side: OwnedFd,
     }
 
+    impl Drop for Pty {
+        fn drop(&mut self) {
+            // Nothing reads the driver side, so output written by a test is
+            // still queued. On AIX closing the terminal side waits for that
+            // output to drain, which never happens; discard it instead.
+            // SAFETY: the descriptor is an open terminal.
+            unsafe { libc::tcflush(self.terminal_side.as_raw_fd(), libc::TCOFLUSH) };
+        }
+    }
+
+    #[cfg(target_os = "aix")]
+    pub(crate) fn open_pty() -> Pty {
+        // AIX has no openpty, and `libc` binds none of the POSIX pty calls
+        // for it.
+        unsafe extern "C" {
+            fn posix_openpt(flags: libc::c_int) -> libc::c_int;
+            fn grantpt(fd: libc::c_int) -> libc::c_int;
+            fn unlockpt(fd: libc::c_int) -> libc::c_int;
+            fn ptsname(fd: libc::c_int) -> *mut libc::c_char;
+        }
+        // SAFETY: posix_openpt has no preconditions.
+        let driver = unsafe { posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(driver >= 0, "posix_openpt: {}", io::Error::last_os_error());
+        // SAFETY: `driver` was just opened and is owned by nothing else.
+        let driver = unsafe { OwnedFd::from_raw_fd(driver) };
+        // SAFETY: `driver` is an open pseudo-terminal controller.
+        unsafe {
+            assert_eq!(grantpt(driver.as_raw_fd()), 0);
+            assert_eq!(unlockpt(driver.as_raw_fd()), 0);
+        }
+        // SAFETY: `driver` is an unlocked controller, so ptsname returns
+        // its terminal's path.
+        let name = unsafe { std::ffi::CStr::from_ptr(ptsname(driver.as_raw_fd())) };
+        // SAFETY: `name` is a NUL-terminated path.
+        let terminal = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(
+            terminal >= 0,
+            "open {name:?}: {}",
+            io::Error::last_os_error()
+        );
+        Pty {
+            // SAFETY: `terminal` was just opened and is owned by nothing else.
+            terminal_side: unsafe { OwnedFd::from_raw_fd(terminal) },
+            _driver_side: driver,
+        }
+    }
+
+    #[cfg(not(target_os = "aix"))]
     pub(crate) fn open_pty() -> Pty {
         let (mut driver, mut terminal) = (0 as RawFd, 0 as RawFd);
         // SAFETY: `openpty` fills the two descriptors; the name, termios
@@ -1767,14 +1819,17 @@ pub(crate) mod tty_tests {
 
     #[test]
     fn speed_codes_are_turned_into_baud_rates() {
-        for (speed, baud) in [
+        #[allow(unused_mut)]
+        let mut cases = vec![
             (libc::B0, 0),
             (libc::B300, 300),
             (libc::B9600, 9600),
             (libc::B38400, 38400),
-            (libc::B115200, 115_200),
-            (libc::B230400, 230_400),
-        ] {
+        ];
+        // AIX's termios stops at B38400.
+        #[cfg(not(target_os = "aix"))]
+        cases.extend([(libc::B115200, 115_200), (libc::B230400, 230_400)]);
+        for (speed, baud) in cases {
             assert_eq!(speed_to_baud(speed), baud);
         }
 
